@@ -1313,7 +1313,7 @@ impl Tagger {
         // never read.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         const DIR_OPEN_FLAGS: libc::c_int =
-            libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
+            libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         const DIR_OPEN_FLAGS: libc::c_int =
             libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
