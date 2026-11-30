@@ -138,7 +138,8 @@ All notable changes to this project will be documented in this file. See [standa
   symlinks at every level, `..` above the root, and non-regular files. It is
   not identical to `RESOLVE_BENEATH`: a walked directory renamed out of the
   asset root mid-walk is refused only best-effort, by comparing the opened
-  file's `/proc/self/fd` link with its expected location, which needs `/proc`.
+  file's `/proc/self/fd` link with its expected location. The fallback
+  requires `/proc`.
 - A job `path_format` segment that exists only for empty tokens no longer
   becomes a path component: if every token in a segment resolves empty, the
   literal text around them leaves no segment, so `({metadata_id})` in supplied
