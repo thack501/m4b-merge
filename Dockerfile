@@ -6,7 +6,8 @@ FROM rust:1.96-alpine AS builder
 WORKDIR /app
 
 # Release identity is compiled into both CLI and API user-agent.
-ARG VERSION
+# NAS deploy branch: stamp the base release so Bragibooks accepts the engine version.
+ARG VERSION=2.3.1
 ARG GIT_COMMIT
 
 # Install build dependencies (binutils provides strip for the single
@@ -42,7 +43,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 FROM alpine:3.24 AS runtime
 
 # Accept the version arg for image metadata
-ARG VERSION=dev
+ARG VERSION=2.3.1
 ARG GIT_COMMIT=unknown
 LABEL org.opencontainers.image.version=$VERSION \
       org.opencontainers.image.revision=$GIT_COMMIT
