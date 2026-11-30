@@ -1172,7 +1172,8 @@ impl Tagger {
     /// The open is atomic and root-relative: the asset root is opened as a
     /// directory descriptor, the cover is resolved against it without
     /// following symlinks (Linux: `openat2` with `RESOLVE_BENEATH |
-    /// RESOLVE_NO_SYMLINKS`; other Unix: one `openat` with `O_NOFOLLOW` on
+    /// RESOLVE_NO_SYMLINKS`, or a no-follow component walk when the kernel
+    /// lacks `openat2`; other Unix: one `openat` with `O_NOFOLLOW` on
     /// the final component, whose residual exposure to symlinked
     /// intermediate components is closed by verifying the opened
     /// descriptor's canonical location stays under the root, see
@@ -1291,22 +1292,17 @@ impl Tagger {
         })
     }
 
-    /// Unix implementation of the root-relative cover open (see the
-    /// non-unix twin for the platform fallback).
+    /// Open each of `names` in turn as a directory beneath `start`, never
+    /// following a symlink, and return the final directory. Shared by the
+    /// asset-root walk and the `openat2` fallback walk; the caller maps the
+    /// raw `io::Error` (ELOOP, ENOTDIR, ENOENT, EACCES, ...) to its own
+    /// diagnosis. An empty `names` returns `start` itself.
     #[cfg(unix)]
-    fn open_cover_in_root(
-        cover_path: &Path,
-        relative: &Path,
-        asset_root: &Path,
-    ) -> Result<std::fs::File> {
+    fn open_dir_chain<'a>(
+        start: std::fs::File,
+        names: impl IntoIterator<Item = &'a std::ffi::OsStr>,
+    ) -> std::io::Result<std::fs::File> {
         use std::os::fd::{AsRawFd, FromRawFd};
-        // The root fd must NOT be obtained by opening `asset_root`
-        // directly: that follows a final-component symlink, so a root that
-        // is swapped for a symlink after `canonicalize` above would pin an
-        // outside directory, and the `openat2` lookup below would then
-        // resolve relative to it. Instead walk every component from `/`
-        // with `openat(O_NOFOLLOW)`: no component, including the last,
-        // may be a symlink.
         use std::os::unix::ffi::OsStrExt;
         // Directory-open flags for the per-component walk. Linux/Android
         // have `O_PATH`: execute-only (`0711`) ancestors stay walkable.
@@ -1321,63 +1317,180 @@ impl Tagger {
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         const DIR_OPEN_FLAGS: libc::c_int =
             libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
-        let mut root_fd = std::fs::File::open("/").map_err(|e| {
+        let mut dir = start;
+        for name in names {
+            let mut name_bytes = name.as_bytes().to_vec();
+            name_bytes.push(0);
+            // SAFETY: `dir` is a valid directory descriptor for every
+            // iteration (`start` first, then each directory opened below)
+            // and `name_bytes` is NUL-terminated. `O_NOFOLLOW` refuses a
+            // symlink at this component; `O_DIRECTORY` refuses a
+            // non-directory, on every Unix target. On Linux/Android the
+            // walk uses `O_PATH`, which needs only execute permission on
+            // each component; on the other Unix targets it uses
+            // `O_RDONLY`, which needs read permission. The old directory
+            // fd is closed before it is shadowed, so no fd leaks on any
+            // path.
+            let next = unsafe {
+                libc::openat(dir.as_raw_fd(), name_bytes.as_ptr().cast(), DIR_OPEN_FLAGS)
+            };
+            if next < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let next_dir = unsafe { std::fs::File::from_raw_fd(next) };
+            // Closes the previous directory fd before it is shadowed.
+            drop(std::mem::replace(&mut dir, next_dir));
+        }
+        Ok(dir)
+    }
+
+    /// Wrap a freshly opened cover descriptor and require it to name a
+    /// regular file. Shared by every open arm so the check lives in one
+    /// place. The caller passes ownership of `fd`, which must be a valid,
+    /// open descriptor that nothing else will close.
+    #[cfg(unix)]
+    fn cover_file_from_fd(fd: std::os::fd::RawFd, cover_path: &Path) -> Result<std::fs::File> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: the caller guarantees `fd` is a valid descriptor it owns.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = file.metadata().map_err(|e| {
+            TaggingError::CoverDownload(format!(
+                "Failed to stat local cover {}: {e}",
+                cover_path.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(TaggingError::CoverDownload(format!(
+                "Local cover {} is not a regular file",
+                cover_path.display()
+            )));
+        }
+        Ok(file)
+    }
+
+    /// Fallback for kernels without `openat2` (pre-5.6, for example Synology
+    /// DSM 7 on 4.4): open `relative` beneath `root_fd` one component at a
+    /// time without ever following a symlink.
+    ///
+    /// Every component must be a plain name: `..`, `.`, a root or a prefix
+    /// (and an empty path) is refused as `CoverPathOutsideAssetRoot`
+    /// lexically, before any syscall. Intermediate components open with
+    /// `O_NOFOLLOW | O_DIRECTORY`, the final one with `O_NOFOLLOW |
+    /// O_NONBLOCK` and must be a regular file. As defense in depth the
+    /// opened descriptor's canonical location (via `fd_canonical`) must
+    /// still sit under `asset_root`. Unlike `openat2` this is not a single
+    /// atomic lookup, but no step can traverse a symlink, so a concurrent
+    /// swap fails the open instead of escaping.
+    #[cfg(target_os = "linux")]
+    fn open_beneath_by_walk(
+        root_fd: &std::fs::File,
+        relative: &Path,
+        cover_path: &Path,
+        asset_root: &Path,
+    ) -> Result<std::fs::File> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let escape = || TaggingError::CoverPathOutsideAssetRoot(cover_path.display().to_string());
+        let mut names = Vec::new();
+        for comp in relative.components() {
+            match comp {
+                std::path::Component::Normal(name) => names.push(name),
+                _ => return Err(escape()),
+            }
+        }
+        let Some((file_name, dir_names)) = names.split_last() else {
+            return Err(escape());
+        };
+        // Same diagnosis as the `openat2` arm: a missing entry or missing
+        // permission is a content problem, a symlink or non-directory
+        // component is an escape.
+        let map_error = |error: std::io::Error| match error.raw_os_error() {
+            Some(code) if code == libc::ENOENT || code == libc::EACCES => {
+                TaggingError::CoverDownload(format!(
+                    "Local cover file {} is not readable: {error}",
+                    cover_path.display()
+                ))
+            }
+            _ => escape(),
+        };
+        let start = root_fd.try_clone().map_err(map_error)?;
+        let dir = Self::open_dir_chain(start, dir_names.iter().copied()).map_err(map_error)?;
+        let mut name = file_name.as_bytes().to_vec();
+        name.push(0);
+        // SAFETY: `dir` is a valid directory descriptor and `name` is
+        // NUL-terminated. `O_NOFOLLOW` refuses a symlink final component;
+        // `O_NONBLOCK` keeps a FIFO from blocking the open and is inert on
+        // a regular file, the only entry accepted below.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr().cast(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(map_error(std::io::Error::last_os_error()));
+        }
+        let file = Self::cover_file_from_fd(fd, cover_path)?;
+        if !Self::fd_canonical(fd).is_some_and(|p| p.starts_with(asset_root)) {
+            return Err(escape());
+        }
+        Ok(file)
+    }
+
+    /// Unix implementation of the root-relative cover open (see the
+    /// non-unix twin for the platform fallback).
+    #[cfg(unix)]
+    fn open_cover_in_root(
+        cover_path: &Path,
+        relative: &Path,
+        asset_root: &Path,
+    ) -> Result<std::fs::File> {
+        use std::os::fd::AsRawFd;
+        // The root fd must NOT be obtained by opening `asset_root`
+        // directly: that follows a final-component symlink, so a root that
+        // is swapped for a symlink after `canonicalize` above would pin an
+        // outside directory, and the `openat2` lookup below would then
+        // resolve relative to it. Instead walk every component from `/`
+        // with `openat(O_NOFOLLOW)`: no component, including the last,
+        // may be a symlink.
+        let root_start = std::fs::File::open("/").map_err(|e| {
             TaggingError::CoverDownload(format!(
                 "Asset root {} is not usable: {}",
                 asset_root.display(),
                 e
             ))
         })?;
+        let mut root_names = Vec::new();
         for comp in asset_root.components() {
-            let name = match comp {
+            match comp {
                 // `asset_root` is the `canonicalize`d root: the leading
                 // `RootDir` names `/`, already held by the fd; only plain
                 // name components remain, so no `.`/`..` can appear.
-                std::path::Component::RootDir => continue,
-                std::path::Component::Normal(name) => name,
+                std::path::Component::RootDir => {}
+                std::path::Component::Normal(name) => root_names.push(name),
                 // Anything else is a diagnosed refusal, not guessed at.
                 _ => {
                     return Err(TaggingError::CoverPathOutsideAssetRoot(
                         cover_path.display().to_string(),
                     ));
                 }
-            };
-            let mut name_bytes = name.as_bytes().to_vec();
-            name_bytes.push(0);
-            // SAFETY: `root_fd` is a valid directory descriptor for every
-            // iteration (`/` first, then each directory opened below) and
-            // `name_bytes` is NUL-terminated. `O_NOFOLLOW` refuses a
-            // symlink at this component; `O_DIRECTORY` refuses a
-            // non-directory, on every Unix target. On Linux/Android the
-            // walk uses `O_PATH`, which needs only execute permission on
-            // each component (an execute-only `0711` ancestor stays
-            // walkable); on the other Unix targets it uses `O_RDONLY`,
-            // which needs read permission on each component. In both
-            // cases the fd is used solely as an `openat`/`openat2`
-            // dirfd, never read. The old directory fd is closed before
-            // the replacement is opened, so no fd leaks on any path.
-            let next = unsafe {
-                libc::openat(root_fd.as_raw_fd(), name_bytes.as_ptr().cast(), DIR_OPEN_FLAGS)
-            };
-            if next < 0 {
-                let error = std::io::Error::last_os_error();
-                return Err(match error.raw_os_error() {
-                    // A symlink component (ELOOP) or a non-directory
-                    // component (ENOTDIR) is a path-escape refusal, same
-                    // as the root-relative open below; EACCES and other
-                    // I/O failures are diagnosed refusals, not escapes.
-                    Some(code) if code == libc::ELOOP || code == libc::ENOTDIR => {
-                        TaggingError::CoverPathOutsideAssetRoot(cover_path.display().to_string())
-                    }
-                    _ => TaggingError::CoverDownload(format!(
-                        "Asset root component is not accessible: {error}"
-                    )),
-                });
             }
-            let next_dir = unsafe { std::fs::File::from_raw_fd(next) };
-            // Closes the previous directory fd before it is shadowed.
-            drop(std::mem::replace(&mut root_fd, next_dir));
         }
+        let root_fd = Self::open_dir_chain(root_start, root_names).map_err(|error| {
+            match error.raw_os_error() {
+                // A symlink component (ELOOP) or a non-directory
+                // component (ENOTDIR) is a path-escape refusal, same as
+                // the root-relative open below; EACCES and other I/O
+                // failures are diagnosed refusals, not escapes.
+                Some(code) if code == libc::ELOOP || code == libc::ENOTDIR => {
+                    TaggingError::CoverPathOutsideAssetRoot(cover_path.display().to_string())
+                }
+                _ => TaggingError::CoverDownload(format!(
+                    "Asset root component is not accessible: {error}"
+                )),
+            }
+        })?;
         #[cfg(target_os = "linux")]
         {
             // `openat2` resolves the whole relative path against the root
@@ -1419,6 +1532,12 @@ impl Tagger {
             };
             if fd < 0 {
                 let error = std::io::Error::last_os_error();
+                // Pre-5.6 kernel: no `openat2`. Fall back to the lexical,
+                // no-follow component walk; every other errno keeps its
+                // diagnosis below.
+                if error.raw_os_error() == Some(libc::ENOSYS) {
+                    return Self::open_beneath_by_walk(&root_fd, relative, cover_path, asset_root);
+                }
                 return match error.raw_os_error() {
                     // Missing file, missing directory component, or no read
                     // permission: a content problem, not an escape.
@@ -1432,14 +1551,15 @@ impl Tagger {
                             cover_path.display()
                         )))
                     }
-                    // `openat2` unavailable (pre-5.6 kernel) or rejected
-                    // (e.g. by a seccomp filter): an environment limit, not
-                    // a path escape — say so, with a way out.
-                    Some(code) if code == libc::ENOSYS || code == libc::EINVAL => {
+                    // `openat2` rejected (e.g. by a seccomp filter): an
+                    // environment limit, not a path escape. Say so, with a
+                    // way out. (ENOSYS never reaches here: it takes the
+                    // component-walk fallback above.)
+                    Some(code) if code == libc::EINVAL => {
                         Err(TaggingError::CoverDownload(format!(
-                            "Local cover validation needs the openat2 syscall, which this \
-                             environment does not support ({error}); run on a Linux kernel 5.6 \
-                             or newer, or drop the local cover from the job"
+                            "Local cover validation could not use the openat2 syscall, which \
+                             this environment rejected ({error}); drop the local cover from \
+                             the job"
                         )))
                     }
                     // A symlink component (any level, including the final
@@ -1451,20 +1571,7 @@ impl Tagger {
                 };
             }
             drop(root_fd);
-            let file = unsafe { std::fs::File::from_raw_fd(fd) };
-            let meta = file.metadata().map_err(|e| {
-                TaggingError::CoverDownload(format!(
-                    "Failed to stat local cover {}: {e}",
-                    cover_path.display()
-                ))
-            })?;
-            if !meta.is_file() {
-                return Err(TaggingError::CoverDownload(format!(
-                    "Local cover {} is not a regular file",
-                    cover_path.display()
-                )));
-            }
-            Ok(file)
+            Self::cover_file_from_fd(fd, cover_path)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1500,19 +1607,7 @@ impl Tagger {
                 };
             }
             drop(root_fd);
-            let file = unsafe { std::fs::File::from_raw_fd(fd) };
-            let meta = file.metadata().map_err(|e| {
-                TaggingError::CoverDownload(format!(
-                    "Failed to stat local cover {}: {e}",
-                    cover_path.display()
-                ))
-            })?;
-            if !meta.is_file() {
-                return Err(TaggingError::CoverDownload(format!(
-                    "Local cover {} is not a regular file",
-                    cover_path.display()
-                )));
-            }
+            let file = Self::cover_file_from_fd(fd, cover_path)?;
             // `O_NOFOLLOW` only refuses a symlink at the final component; a
             // symlinked intermediate component would have been followed
             // during resolution. Close the gap by verifying the opened
@@ -1531,10 +1626,11 @@ impl Tagger {
 
     /// Resolve the canonical location of an open file descriptor without
     /// going back through its pathname: Linux exposes it through procfs,
-    /// Apple, DragonFly, and NetBSD provide `F_GETPATH`. Used only by the
-    /// non-Linux unix fallback (the Linux arm uses `openat2` directly).
+    /// Apple, DragonFly, and NetBSD provide `F_GETPATH`. Used by the
+    /// non-Linux unix fallback and by the Linux `openat2`-less component
+    /// walk (the strict `openat2` path does not need it).
     #[cfg(unix)]
-    #[cfg_attr(any(target_os = "linux", target_os = "android"), allow(dead_code))]
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     fn fd_canonical(fd: std::os::fd::RawFd) -> Option<std::path::PathBuf> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -4441,6 +4537,122 @@ mod tests {
             matches!(err, TaggingError::CoverDownload(_)),
             "expected non-regular-file refusal, got {err:?}"
         );
+    }
+
+    /// Canonical asset root inside `temp_dir` plus an open descriptor for
+    /// it, the inputs `open_beneath_by_walk` takes from `open_cover_in_root`.
+    #[cfg(target_os = "linux")]
+    fn walk_fixture(temp_dir: &TempDir) -> (std::path::PathBuf, std::fs::File) {
+        let root = temp_dir.path().join("assets");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let root_fd = std::fs::File::open(&root).unwrap();
+        (root, root_fd)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn walk_fallback_opens_a_nested_regular_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let (root, root_fd) = walk_fixture(&temp_dir);
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/cover.png"), b"png").unwrap();
+        let relative = Path::new("a/b/cover.png");
+        let file =
+            Tagger::open_beneath_by_walk(&root_fd, relative, &root.join(relative), &root).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 3);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn walk_fallback_refuses_a_symlink_final_component() {
+        let temp_dir = TempDir::new().unwrap();
+        let (root, root_fd) = walk_fixture(&temp_dir);
+        let outside = temp_dir.path().join("outside.png");
+        std::fs::write(&outside, b"png").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link.png")).unwrap();
+        let relative = Path::new("link.png");
+        let err = Tagger::open_beneath_by_walk(&root_fd, relative, &root.join(relative), &root)
+            .unwrap_err();
+        assert!(matches!(err, TaggingError::CoverPathOutsideAssetRoot(_)), "got {err:?}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn walk_fallback_refuses_a_symlinked_intermediate_directory() {
+        let temp_dir = TempDir::new().unwrap();
+        let (root, root_fd) = walk_fixture(&temp_dir);
+        let outside = temp_dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("cover.png"), b"png").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linkdir")).unwrap();
+        // A symlinked directory that stays inside the root is refused too:
+        // the canonical-location check alone would accept it, so only the
+        // `O_NOFOLLOW` walk catches it.
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::write(root.join("real/cover.png"), b"png").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("innerlink")).unwrap();
+        for bad in ["linkdir/cover.png", "innerlink/cover.png"] {
+            let relative = Path::new(bad);
+            let err = Tagger::open_beneath_by_walk(&root_fd, relative, &root.join(relative), &root)
+                .unwrap_err();
+            assert!(
+                matches!(err, TaggingError::CoverPathOutsideAssetRoot(_)),
+                "{bad:?}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn walk_fallback_refuses_non_normal_components() {
+        let temp_dir = TempDir::new().unwrap();
+        let (root, root_fd) = walk_fixture(&temp_dir);
+        std::fs::write(temp_dir.path().join("outside.png"), b"png").unwrap();
+        std::fs::write(root.join("cover.png"), b"png").unwrap();
+        for bad in ["../outside.png", "./cover.png", "/cover.png", ""] {
+            let relative = Path::new(bad);
+            let err = Tagger::open_beneath_by_walk(&root_fd, relative, &root.join(relative), &root)
+                .unwrap_err();
+            assert!(
+                matches!(err, TaggingError::CoverPathOutsideAssetRoot(_)),
+                "{bad:?} must be refused lexically, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn walk_fallback_refuses_a_fifo_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let (root, root_fd) = walk_fixture(&temp_dir);
+        let fifo = root.join("cover.fifo");
+        let mut fifo_bytes = fifo.as_os_str().as_bytes().to_vec();
+        fifo_bytes.push(0);
+        // SAFETY: fifo_bytes is a valid NUL-terminated pathname.
+        assert_eq!(unsafe { libc::mkfifo(fifo_bytes.as_ptr().cast(), 0o600) }, 0);
+        let relative = Path::new("cover.fifo");
+        let err = Tagger::open_beneath_by_walk(&root_fd, relative, &fifo, &root).unwrap_err();
+        assert!(matches!(err, TaggingError::CoverDownload(_)), "got {err:?}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn walk_fallback_reports_a_missing_file_as_not_readable() {
+        let temp_dir = TempDir::new().unwrap();
+        let (root, root_fd) = walk_fixture(&temp_dir);
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        for missing in ["missing.png", "a/missing.png", "nodir/missing.png"] {
+            let relative = Path::new(missing);
+            let err = Tagger::open_beneath_by_walk(&root_fd, relative, &root.join(relative), &root)
+                .unwrap_err();
+            assert!(
+                matches!(&err, TaggingError::CoverDownload(m) if m.contains("not readable")),
+                "{missing:?}: expected not-readable, got {err:?}"
+            );
+        }
     }
 
     #[test]
