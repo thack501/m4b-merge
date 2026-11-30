@@ -40,4 +40,5 @@ tracing-test = "0.2"
 # this patch stops advisory coverage for mp4ameta; replace it with a released
 # version as soon as one contains the fix.
 [patch.crates-io]
-mp4ameta = { git = "https://github.com/djdembeck/mp4ameta", rev = "f0a86397c8f6b82fc72c850761b32760a3b17491" }
+# NAS deploy branch: f0a8639 plus the multi-mdat write fix (thack501/mp4ameta nas/combined).
+mp4ameta = { git = "https://github.com/thack501/mp4ameta", rev = "024e9c748c534ab9468ede9f741c8f575902279b" }
