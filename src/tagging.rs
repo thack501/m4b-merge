@@ -4638,6 +4638,111 @@ mod tests {
         assert!(matches!(err, TaggingError::CoverDownload(_)), "got {err:?}");
     }
 
+    /// Review harness: run `f` on a fresh thread whose seccomp filter makes
+    /// `openat2` fail with ENOSYS, as on a pre-5.6 kernel.
+    #[cfg(target_os = "linux")]
+    #[rustfmt::skip]
+    fn review_with_enosys<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        std::thread::spawn(move || {
+            #[allow(dead_code)]
+            #[repr(C)]
+            struct SockFilter {
+                code: u16,
+                jt: u8,
+                jf: u8,
+                k: u32,
+            }
+            #[allow(dead_code)]
+            #[repr(C)]
+            struct SockFprog {
+                len: u16,
+                filter: *const SockFilter,
+            }
+            let filter = [
+                SockFilter { code: 0x20, jt: 0, jf: 0, k: 0 },
+                SockFilter { code: 0x15, jt: 0, jf: 1, k: libc::SYS_openat2 as u32 },
+                SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x0005_0000 | libc::ENOSYS as u32 },
+                SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x7fff_0000 },
+            ];
+            let prog = SockFprog { len: filter.len() as u16, filter: filter.as_ptr() };
+            // SAFETY: test-only seccomp install on this thread.
+            unsafe {
+                assert_eq!(
+                    libc::prctl(38, 1 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong),
+                    0
+                );
+                assert_eq!(
+                    libc::prctl(22, 2 as libc::c_ulong, &prog as *const SockFprog as libc::c_ulong),
+                    0,
+                    "seccomp install: {}",
+                    std::io::Error::last_os_error()
+                );
+                let raw = libc::syscall(libc::SYS_openat2, -1, std::ptr::null::<u8>(), std::ptr::null::<u8>(), 0usize);
+                assert_eq!(raw, -1);
+                assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENOSYS));
+            }
+            f()
+        })
+        .join()
+        .unwrap()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[rustfmt::skip]
+    fn review_enosys_dispatch_is_testable_end_to_end() {
+        let temp_dir = TempDir::new().unwrap();
+        let (root, _root_fd) = walk_fixture(&temp_dir);
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/cover.png"), b"png").unwrap();
+        let outside = temp_dir.path().join("outside.png");
+        std::fs::write(&outside, b"png").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("a/link.png")).unwrap();
+        review_with_enosys(move || {
+            let rel = Path::new("a/b/cover.png");
+            let f = Tagger::open_cover_in_root(&root.join(rel), rel, &root).unwrap();
+            assert_eq!(f.metadata().unwrap().len(), 3);
+            let rel = Path::new("a/link.png");
+            let err = Tagger::open_cover_in_root(&root.join(rel), rel, &root).unwrap_err();
+            assert!(matches!(err, TaggingError::CoverPathOutsideAssetRoot(_)), "{err:?}");
+        });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[rustfmt::skip]
+    fn review_drift_regular_file_used_as_directory() {
+        let temp_dir = TempDir::new().unwrap();
+        let (root, _root_fd) = walk_fixture(&temp_dir);
+        std::fs::write(root.join("file.png"), b"png").unwrap();
+        let rel = Path::new("file.png/cover.png");
+        let strict = format!("{:?}", Tagger::open_cover_in_root(&root.join(rel), rel, &root).unwrap_err());
+        let walk = review_with_enosys(move || {
+            let rel = Path::new("file.png/cover.png");
+            format!("{:?}", Tagger::open_cover_in_root(&root.join(rel), rel, &root).unwrap_err())
+        });
+        assert_eq!(strict.split('(').next(), walk.split('(').next(), "strict: {strict} / fallback: {walk}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[rustfmt::skip]
+    fn review_drift_inner_dotdot_that_stays_inside() {
+        let temp_dir = TempDir::new().unwrap();
+        let (root, _root_fd) = walk_fixture(&temp_dir);
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("cover.png"), b"png").unwrap();
+        let cover = root.join("a/../cover.png");
+        // Same derivation as embed_cover_local_file: the `..` survives.
+        let rel = cover.strip_prefix(&root).unwrap().to_path_buf();
+        assert_eq!(rel, Path::new("a/../cover.png"));
+        let strict = format!("{:?}", Tagger::open_cover_in_root(&cover, &rel, &root).map(|_| ()));
+        let walk = review_with_enosys(move || {
+            format!("{:?}", Tagger::open_cover_in_root(&cover, &rel, &root).map(|_| ()))
+        });
+        assert_eq!(strict, walk, "strict: {strict} / fallback: {walk}");
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn walk_fallback_reports_a_missing_file_as_not_readable() {
